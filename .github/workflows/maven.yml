@@ -6,7 +6,7 @@
 name: Java CI with Maven
 
 on:
-  # disable this workflow(publish-cloudsmith will be used)
+  # disable this workflow(publish-maven will be used)
   # push:
   #   branches: [ main, master ]
   # pull_request:
