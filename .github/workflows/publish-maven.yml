@@ -1,8 +1,13 @@
 name: Publish Maven package (API)
 
-# Publishes to AWS S3 behind CloudFront, which repo.sendbird.com routes to after the cutover.
-# Cloudsmith (legacy) is kept for the migration window and for a rollback. Everything Cloudsmith-specific
-# is marked "Cloudsmith (legacy)" so that it can be found with `git grep` and removed with Cloudsmith.
+# Builds a release tag and publishes it to AWS S3 behind CloudFront, which repo.sendbird.com routes to
+# after the cutover. Cloudsmith (legacy) is kept as a separate job for a rollback. Everything
+# Cloudsmith-specific is marked "Cloudsmith (legacy)" so that it can be found with `git grep` and
+# removed with Cloudsmith.
+#
+# The build job has no secrets and no AWS access. Only the S3 publish job runs in the `release`
+# environment, which holds the signing key and the AWS values as secrets (masked in the logs). That job
+# runs no project code: it signs and uploads the files the build job produced.
 
 on:
   release:
@@ -10,16 +15,12 @@ on:
 
   workflow_dispatch:
     inputs:
-      ref:
-        description: "Git ref to build (branch, tag, or SHA). A production S3 publish must build the release tag, the same as tag_name."
-        required: true
-        type: string
       tag_name:
-        description: "Tag name for version validation (e.g., 1.1.0 or v1.1.0). Must match pom.xml project.version."
+        description: "Release tag to build and publish, e.g. 2.1.6. It must be on main and match pom.xml project.version."
         required: true
         type: string
       maven_publish_target:
-        description: "Maven repository to publish to: s3 (AWS S3 behind CloudFront) or cloudsmith (legacy)"
+        description: "s3 (AWS S3 behind CloudFront), or cloudsmith (legacy, for a rollback)"
         required: false
         type: choice
         options:
@@ -27,14 +28,9 @@ on:
           # Cloudsmith (legacy)
           - cloudsmith
         default: s3
-      is_test:
-        description: "s3 only: publish to the test bucket with the test role. The same version can be published again."
-        required: false
-        type: boolean
-        default: false
       # Cloudsmith (legacy)
       cloudsmith_repo:
-        description: "cloudsmith only: Cloudsmith REPO slug (use test repo for PR validation). Leave empty to use repo variable."
+        description: "cloudsmith only: Cloudsmith repository slug. Leave empty to use the CLOUDSMITH_REPO variable."
         required: false
         type: string
 
@@ -42,22 +38,18 @@ permissions:
   contents: read
 
 jobs:
-  publish:
-    name: Build and publish
+  build:
+    name: Build
+    # A published version cannot be replaced, so pre-releases are not published.
+    if: github.event_name != 'release' || !github.event.release.prerelease
     runs-on: ubuntu-latest
-    # SIGNING_KEY/SIGNING_PASSWORD and the AWS_* variables live in this environment, which only
-    # release tags (*.*.*) and main can use. github.ref decides that, not the `ref` input.
-    environment: release
-    # Publishing rewrites maven-metadata.xml, so never run two publishes at once.
-    concurrency:
-      group: maven-publish
-      cancel-in-progress: false
     permissions:
       contents: read
-      id-token: write # OIDC token for aws-actions/configure-aws-credentials
-    strategy:
-      matrix:
-        java: ["8"]
+    outputs:
+      target: ${{ steps.resolve.outputs.target }}
+      version: ${{ steps.pom.outputs.version }}
+      artifact_id: ${{ steps.pom.outputs.artifact_id }}
+      artifact_path: ${{ steps.pom.outputs.artifact_path }}
 
     steps:
       - name: Resolve inputs
@@ -65,82 +57,68 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
-          INPUT_REF: ${{ inputs.ref }}
           INPUT_TAG_NAME: ${{ inputs.tag_name }}
           INPUT_TARGET: ${{ inputs.maven_publish_target }}
-          INPUT_IS_TEST: ${{ inputs.is_test }}
-          # Test and production values never fall back to each other, so a missing value fails the run
-          # instead of publishing to the other bucket.
-          AWS_MAVEN_S3_URL: ${{ vars.AWS_MAVEN_S3_URL }}
-          AWS_MAVEN_REPO_URL: ${{ vars.AWS_MAVEN_REPO_URL }}
-          AWS_MAVEN_TEST_S3_URL: ${{ vars.AWS_MAVEN_TEST_S3_URL }}
-          AWS_MAVEN_TEST_REPO_URL: ${{ vars.AWS_MAVEN_TEST_REPO_URL }}
-          # Cloudsmith (legacy)
-          INPUT_CLOUDSMITH_REPO: ${{ inputs.cloudsmith_repo }}
-          DEFAULT_CLOUDSMITH_REPO: ${{ vars.CLOUDSMITH_REPO }}
-          CLOUDSMITH_OWNER: ${{ vars.CLOUDSMITH_OWNER }}
         run: |
           set -euo pipefail
 
           if [ "$EVENT_NAME" = "release" ]; then
-            REF="$RELEASE_TAG_NAME"
             TAG_NAME="$RELEASE_TAG_NAME"
             TARGET="s3"
-            IS_TEST="false"
           else
-            REF="$INPUT_REF"
             TAG_NAME="$INPUT_TAG_NAME"
             TARGET="${INPUT_TARGET:-s3}"
-            IS_TEST="${INPUT_IS_TEST:-false}"
           fi
 
-          # A production S3 publish cannot be undone, so it builds the release tag, never a branch or SHA.
-          if [ "$TARGET" = "s3" ] && [ "$IS_TEST" != "true" ] && [ "$REF" != "$TAG_NAME" ]; then
-            echo "::error::A production S3 publish builds the release tag: set ref to ${TAG_NAME}."
+          # Release versions only. A SNAPSHOT or other suffix would get file names that the publish jobs do not expect.
+          if ! [[ "$TAG_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The tag must be a release version like 2.1.6."
             exit 1
           fi
-
-          {
-            echo "ref=$REF"
-            echo "tag_name=$TAG_NAME"
-            echo "target=$TARGET"
-            echo "is_test=$IS_TEST"
-          } >> "$GITHUB_OUTPUT"
-
-          if [ "$TARGET" = "s3" ]; then
-            if [ "$IS_TEST" = "true" ]; then
-              S3_URL="$AWS_MAVEN_TEST_S3_URL"
-              REPO_URL="$AWS_MAVEN_TEST_REPO_URL"
-            else
-              S3_URL="$AWS_MAVEN_S3_URL"
-              REPO_URL="$AWS_MAVEN_REPO_URL"
-            fi
-            if [ -z "$S3_URL" ] || [ -z "$REPO_URL" ]; then
-              echo "::error::The S3 URL or repository URL variable is not set (is_test=$IS_TEST)."
+          case "$TARGET" in
+            s3 | cloudsmith) ;;
+            *)
+              echo "::error::Unknown maven_publish_target."
               exit 1
-            fi
-            echo "s3_url=${S3_URL%/}" >> "$GITHUB_OUTPUT"
-            echo "repo_url=${REPO_URL%/}" >> "$GITHUB_OUTPUT"
-          fi
+              ;;
+          esac
 
-          # Cloudsmith (legacy)
-          if [ "$TARGET" = "cloudsmith" ]; then
-            echo "cloudsmith_repo=${INPUT_CLOUDSMITH_REPO:-$DEFAULT_CLOUDSMITH_REPO}" >> "$GITHUB_OUTPUT"
-            echo "cloudsmith_owner=$CLOUDSMITH_OWNER" >> "$GITHUB_OUTPUT"
-          fi
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout
+      # Fully qualified: for a bare name, actions/checkout prefers a branch over a tag of the same name.
+      - name: Checkout the release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.resolve.outputs.ref }}
+          ref: refs/tags/${{ steps.resolve.outputs.tag_name }}
           fetch-depth: 0
+          persist-credentials: false
 
+      - name: Verify the release tag
+        env:
+          TAG_NAME: ${{ steps.resolve.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+
+          HEAD_SHA="$(git rev-parse HEAD)"
+          TAG_SHA="$(git rev-parse "refs/tags/${TAG_NAME}^{commit}")"
+          if [ "${HEAD_SHA}" != "${TAG_SHA}" ]; then
+            echo "::error::Checked out ${HEAD_SHA}, but tag ${TAG_NAME} points to ${TAG_SHA}."
+            exit 1
+          fi
+          # Releases are cut from main, so a tag on another branch is not published.
+          if ! git merge-base --is-ancestor "${TAG_SHA}" origin/main; then
+            echo "::error::Tag ${TAG_NAME} (${TAG_SHA}) is not on main."
+            exit 1
+          fi
+          echo "Tag ${TAG_NAME} is ${TAG_SHA}, on main"
+
+      # No dependency cache: a cache saved by another run could change what gets built and signed.
       - name: Set up JDK
         uses: actions/setup-java@v4
         with:
-          java-version: ${{ matrix.java }}
+          java-version: "8"
           distribution: "temurin"
-          cache: maven
           check-latest: true
 
       - name: Validate tag version matches pom version
@@ -150,21 +128,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          TAG_VERSION="${TAG_NAME#v}"
-
-          echo "Tag: ${TAG_NAME}"
-          echo "Tag version: ${TAG_VERSION}"
-
           POM_VERSION="$(mvn -q -DforceStdout help:evaluate -Dexpression=project.version 2>/dev/null || true)"
           if [ -z "${POM_VERSION}" ]; then
-            echo "Failed to read project.version from pom.xml"
+            echo "::error::Failed to read project.version from pom.xml."
             exit 1
           fi
-
-          echo "POM version: ${POM_VERSION}"
-
-          if [ "${TAG_VERSION}" != "${POM_VERSION}" ]; then
-            echo "Version mismatch: tag(${TAG_VERSION}) != pom(${POM_VERSION})"
+          if [ "${TAG_NAME}" != "${POM_VERSION}" ]; then
+            echo "::error::Version mismatch: tag ${TAG_NAME}, pom.xml ${POM_VERSION}."
             exit 1
           fi
 
@@ -180,85 +150,104 @@ jobs:
       - name: Build with Maven
         run: mvn -B package --no-transfer-progress --file pom.xml
 
-      - name: Validate build artifacts exist
-        id: artifacts
-        run: |
-          set -euo pipefail
-
-          echo "== target contents =="
-          ls -al target || true
-
-          MAIN_JAR="$(ls -1 target/*.jar | grep -vE '(-javadoc|-sources|-tests)\.jar$' | head -n 1 || true)"
-          JAVADOC_JAR="$(ls -1 target/*-javadoc.jar | head -n 1 || true)"
-          SOURCES_JAR="$(ls -1 target/*-sources.jar | head -n 1 || true)"
-          TESTS_JAR="$(ls -1 target/*-tests.jar | head -n 1 || true)"
-
-          echo "MAIN_JAR=${MAIN_JAR}"
-          echo "JAVADOC_JAR=${JAVADOC_JAR}"
-          echo "SOURCES_JAR=${SOURCES_JAR}"
-          echo "TESTS_JAR=${TESTS_JAR}"
-
-          if [ -z "${MAIN_JAR}" ] || [ -z "${JAVADOC_JAR}" ] || [ -z "${SOURCES_JAR}" ] || [ -z "${TESTS_JAR}" ]; then
-            echo "Expected 4 jars not found. Ensure build produces:"
-            echo "  main jar, *-javadoc.jar, *-sources.jar, *-tests.jar"
-            exit 1
-          fi
-
-          if [ ! -f "pom.xml" ]; then
-            echo "pom.xml not found at repo root."
-            exit 1
-          fi
-
-          {
-            echo "main_jar=${MAIN_JAR}"
-            echo "javadoc_jar=${JAVADOC_JAR}"
-            echo "sources_jar=${SOURCES_JAR}"
-            echo "tests_jar=${TESTS_JAR}"
-          } >> "$GITHUB_OUTPUT"
-
-      # ---------------------------------------------------------------------------------------------
-      # AWS S3
-      # ---------------------------------------------------------------------------------------------
-
-      # Test runs publish to the test bucket with the test role.
-      - name: Configure AWS credentials (test)
-        if: steps.resolve.outputs.target == 's3' && steps.resolve.outputs.is_test == 'true'
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_TEST_RELEASE_ROLE_ARN }}
-          aws-region: ap-northeast-2
-
-      # Releases assume this repo's CI role through GitHub OIDC, then chain to its publisher role,
-      # which can write only this artifact's path.
-      - name: Configure AWS credentials (CI role)
-        if: steps.resolve.outputs.target == 's3' && steps.resolve.outputs.is_test != 'true'
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
-          aws-region: ap-northeast-2
-
-      - name: Configure AWS credentials (release role)
-        if: steps.resolve.outputs.target == 's3' && steps.resolve.outputs.is_test != 'true'
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_RELEASE_ROLE_ARN }}
-          role-chaining: true
-          # The publisher role's trust does not allow sts:TagSession.
-          role-skip-session-tagging: true
-          aws-region: ap-northeast-2
-
-      # Republishing a version would change the checksums of files that customers already have.
-      # Test runs may publish the same version again.
-      - name: Check the version is not published yet
-        if: steps.resolve.outputs.target == 's3' && steps.resolve.outputs.is_test != 'true'
+      - name: Collect the files to publish
         env:
-          S3_URL: ${{ steps.resolve.outputs.s3_url }}
-          ARTIFACT_PATH: ${{ steps.pom.outputs.artifact_path }}
           ARTIFACT_ID: ${{ steps.pom.outputs.artifact_id }}
           VERSION: ${{ steps.pom.outputs.version }}
         run: |
           set -euo pipefail
 
+          BASE="target/${ARTIFACT_ID}-${VERSION}"
+          DIST="${RUNNER_TEMP}/dist"
+          mkdir -p "${DIST}"
+          for FILE in "${BASE}.jar" "${BASE}-sources.jar" "${BASE}-javadoc.jar" "${BASE}-tests.jar"; do
+            if [ ! -f "${FILE}" ]; then
+              echo "::error::${FILE} was not built."
+              ls -al target || true
+              exit 1
+            fi
+            cp "${FILE}" "${DIST}/"
+          done
+          cp pom.xml "${DIST}/${ARTIFACT_ID}-${VERSION}.pom"
+          ls -al "${DIST}"
+
+      - name: Upload the files to publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: maven-dist
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-s3:
+    name: Publish to AWS S3
+    needs: build
+    if: needs.build.outputs.target == 's3'
+    runs-on: ubuntu-latest
+    # SIGNING_KEY, SIGNING_PASSWORD and the AWS_* values are secrets of this environment, which only
+    # release tags (*.*.*) and main can use.
+    environment: release
+    # Publishing rewrites maven-metadata.xml, so never run two publishes at once.
+    concurrency:
+      group: maven-publish-s3
+      cancel-in-progress: false
+    permissions:
+      id-token: write # OIDC token for aws-actions/configure-aws-credentials
+    env:
+      ARTIFACT_PATH: ${{ needs.build.outputs.artifact_path }}
+      ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+      VERSION: ${{ needs.build.outputs.version }}
+      AWS_MAVEN_S3_URL: ${{ secrets.AWS_MAVEN_S3_URL }}
+      AWS_MAVEN_REPO_URL: ${{ secrets.AWS_MAVEN_REPO_URL }}
+
+    steps:
+      - name: Check the environment secrets
+        run: |
+          set -euo pipefail
+          if [ -z "${AWS_MAVEN_S3_URL}" ] || [ -z "${AWS_MAVEN_REPO_URL}" ]; then
+            echo "::error::AWS_MAVEN_S3_URL and AWS_MAVEN_REPO_URL must be set as secrets of the release environment."
+            exit 1
+          fi
+
+      - name: Download the files to publish
+        uses: actions/download-artifact@v4
+        with:
+          name: maven-dist
+          path: ${{ runner.temp }}/dist
+
+      # Only to run Maven for the signing and staging below.
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+          check-latest: true
+
+      # Assumes this repo's CI role through GitHub OIDC, then chains to its publisher role, which can
+      # write only this artifact's path.
+      - name: Configure AWS credentials (CI role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CI_ROLE_ARN }}
+          aws-region: ap-northeast-2
+          mask-aws-account-id: true
+
+      - name: Configure AWS credentials (release role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_RELEASE_ROLE_ARN }}
+          role-chaining: true
+          # The publisher role's trust does not allow sts:TagSession.
+          role-skip-session-tagging: true
+          aws-region: ap-northeast-2
+          mask-aws-account-id: true
+
+      # Republishing a version would change the checksums of files that customers already have.
+      - name: Check the version is not published yet
+        run: |
+          set -euo pipefail
+
+          S3_URL="${AWS_MAVEN_S3_URL%/}"
           POM_KEY="${S3_URL}/${ARTIFACT_PATH}/${VERSION}/${ARTIFACT_ID}-${VERSION}.pom"
 
           # List instead of get: the release role may list only its own prefix, so S3 answers a get
@@ -269,28 +258,21 @@ jobs:
           set -e
 
           if [ "${CODE}" -eq 0 ]; then
-            echo "::error::${VERSION} is already published (${POM_KEY})."
+            # The .pom is uploaded last, so its presence means an earlier run uploaded every file.
+            echo "::error::${VERSION} is already published. If an earlier run failed after the upload, check the files through CloudFront instead of running again."
             exit 1
           fi
           if [ "${CODE}" -ne 1 ] || [ -s "${RUNNER_TEMP}/s3-ls.err" ]; then
             cat "${RUNNER_TEMP}/s3-ls.err"
             exit 1
           fi
-          echo "Not published yet: ${POM_KEY}"
+          echo "${VERSION} is not published yet"
 
       # Lets Maven lay the files out as a Maven repository (signatures, checksums, maven-metadata.xml)
       # in a local directory, instead of writing the layout by hand. The deploy starts from the published
       # maven-metadata.xml, so it adds the new version to the versions already listed there.
       - name: Stage signed Maven repository
-        if: steps.resolve.outputs.target == 's3'
         env:
-          S3_URL: ${{ steps.resolve.outputs.s3_url }}
-          ARTIFACT_PATH: ${{ steps.pom.outputs.artifact_path }}
-          VERSION: ${{ steps.pom.outputs.version }}
-          MAIN_JAR: ${{ steps.artifacts.outputs.main_jar }}
-          JAVADOC_JAR: ${{ steps.artifacts.outputs.javadoc_jar }}
-          SOURCES_JAR: ${{ steps.artifacts.outputs.sources_jar }}
-          TESTS_JAR: ${{ steps.artifacts.outputs.tests_jar }}
           # Read by the BouncyCastle signer of maven-gpg-plugin, so no gpg keyring or agent is needed.
           MAVEN_GPG_KEY: ${{ secrets.SIGNING_KEY }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.SIGNING_PASSWORD }}
@@ -302,6 +284,8 @@ jobs:
             exit 1
           fi
 
+          S3_URL="${AWS_MAVEN_S3_URL%/}"
+          BASE="${RUNNER_TEMP}/dist/${ARTIFACT_ID}-${VERSION}"
           STAGING="${RUNNER_TEMP}/maven-staging"
           METADATA_FILE="${STAGING}/${ARTIFACT_PATH}/maven-metadata.xml"
           rm -rf "${STAGING}"
@@ -324,14 +308,16 @@ jobs:
             echo "No maven-metadata.xml yet; the deploy creates it."
           fi
 
+          # Runs in an empty directory, so Maven loads no project, extensions or settings besides its own.
+          cd "$(mktemp -d)"
           mvn -B --no-transfer-progress \
             org.apache.maven.plugins:maven-gpg-plugin:3.2.7:sign-and-deploy-file \
             -Dgpg.signer=bc \
-            -DpomFile=pom.xml \
-            -Dfile="${MAIN_JAR}" \
-            -Dsources="${SOURCES_JAR}" \
-            -Djavadoc="${JAVADOC_JAR}" \
-            -Dfiles="${TESTS_JAR}" \
+            -DpomFile="${BASE}.pom" \
+            -Dfile="${BASE}.jar" \
+            -Dsources="${BASE}-sources.jar" \
+            -Djavadoc="${BASE}-javadoc.jar" \
+            -Dfiles="${BASE}-tests.jar" \
             -Dclassifiers=tests \
             -Dtypes=jar \
             -DrepositoryId=maven-staging \
@@ -349,55 +335,60 @@ jobs:
           echo "== staged files =="
           (cd "${STAGING}" && find . -type f | sort)
 
-      # Uploads the version's files before maven-metadata.xml, so the metadata never lists a version
-      # whose files are not there yet. Nothing is deleted, and the release role cannot delete.
+      # The .pom goes last: the check above treats a version with a .pom as published, so a run that
+      # fails before it can run again. maven-metadata.xml follows, so it never lists a version whose
+      # files are not there yet. Nothing is deleted, and the release role cannot delete.
       - name: Upload to S3
-        if: steps.resolve.outputs.target == 's3'
-        env:
-          S3_URL: ${{ steps.resolve.outputs.s3_url }}
-          ARTIFACT_PATH: ${{ steps.pom.outputs.artifact_path }}
-          VERSION: ${{ steps.pom.outputs.version }}
         run: |
           set -euo pipefail
 
-          STAGING="${RUNNER_TEMP}/maven-staging"
+          S3_URL="${AWS_MAVEN_S3_URL%/}"
+          SRC="${RUNNER_TEMP}/maven-staging/${ARTIFACT_PATH}"
+          DEST="${S3_URL}/${ARTIFACT_PATH}"
+          POM="${ARTIFACT_ID}-${VERSION}.pom"
 
-          aws s3 cp "${STAGING}/${ARTIFACT_PATH}/${VERSION}/" "${S3_URL}/${ARTIFACT_PATH}/${VERSION}/" --recursive --no-progress
-          aws s3 cp "${STAGING}/${ARTIFACT_PATH}/maven-metadata.xml" "${S3_URL}/${ARTIFACT_PATH}/maven-metadata.xml" --no-progress
-          aws s3 cp "${STAGING}/${ARTIFACT_PATH}/" "${S3_URL}/${ARTIFACT_PATH}/" --recursive --no-progress \
+          aws s3 cp "${SRC}/${VERSION}/" "${DEST}/${VERSION}/" --recursive --no-progress --exclude "${POM}"
+          aws s3 cp "${SRC}/${VERSION}/${POM}" "${DEST}/${VERSION}/${POM}" --no-progress
+          aws s3 cp "${SRC}/maven-metadata.xml" "${DEST}/maven-metadata.xml" --no-progress
+          aws s3 cp "${SRC}/" "${DEST}/" --recursive --no-progress \
             --exclude "*" --include "maven-metadata.xml.*" --exclude "maven-metadata.xml.asc"
 
       - name: Verify through CloudFront
-        if: steps.resolve.outputs.target == 's3'
-        env:
-          REPO_URL: ${{ steps.resolve.outputs.repo_url }}
-          ARTIFACT_PATH: ${{ steps.pom.outputs.artifact_path }}
-          ARTIFACT_ID: ${{ steps.pom.outputs.artifact_id }}
-          VERSION: ${{ steps.pom.outputs.version }}
         run: |
           set -euo pipefail
 
+          REPO_URL="${AWS_MAVEN_REPO_URL%/}"
           BASE="${REPO_URL}/${ARTIFACT_PATH}/${VERSION}/${ARTIFACT_ID}-${VERSION}"
           for SUFFIX in .pom .pom.asc .jar .jar.asc -sources.jar -sources.jar.asc -javadoc.jar -javadoc.jar.asc -tests.jar -tests.jar.asc; do
             curl -fsS --retry 6 --retry-delay 10 --retry-all-errors -o /dev/null \
-              -w "%{http_code} ${BASE}${SUFFIX}\n" "${BASE}${SUFFIX}"
+              -w "%{http_code} ${ARTIFACT_ID}-${VERSION}${SUFFIX}\n" "${BASE}${SUFFIX}"
           done
 
           # CloudFront may still serve a cached maven-metadata.xml for a while; the files above are what count.
-          METADATA_URL="${REPO_URL}/${ARTIFACT_PATH}/maven-metadata.xml"
-          METADATA="$(curl -fsS "${METADATA_URL}" || true)"
+          METADATA="$(curl -fsS "${REPO_URL}/${ARTIFACT_PATH}/maven-metadata.xml" || true)"
           if grep -qF "<version>${VERSION}</version>" <<< "${METADATA}"; then
-            echo "${METADATA_URL} lists ${VERSION}"
+            echo "maven-metadata.xml lists ${VERSION}"
           else
-            echo "::warning::${METADATA_URL} does not list ${VERSION} yet (CloudFront cache)."
+            echo "::warning::maven-metadata.xml does not list ${VERSION} yet (CloudFront cache)."
           fi
 
-      # ---------------------------------------------------------------------------------------------
-      # Cloudsmith (legacy)
-      # ---------------------------------------------------------------------------------------------
+  # Cloudsmith (legacy): no environment and no AWS access, so neither the signing key nor the AWS values
+  # are available here. Cloudsmith signs server-side.
+  publish-cloudsmith:
+    name: Publish to Cloudsmith (legacy)
+    needs: build
+    if: needs.build.outputs.target == 'cloudsmith'
+    runs-on: ubuntu-latest
+    permissions: {}
+
+    steps:
+      - name: Download the files to publish
+        uses: actions/download-artifact@v4
+        with:
+          name: maven-dist
+          path: ${{ runner.temp }}/dist
 
       - name: Install Cloudsmith CLI
-        if: steps.resolve.outputs.target == 'cloudsmith'
         run: |
           set -euo pipefail
           python3 -m pip install --upgrade pip
@@ -405,51 +396,25 @@ jobs:
           cloudsmith --version
 
       - name: Upload to Cloudsmith Maven via CLI
-        if: steps.resolve.outputs.target == 'cloudsmith'
         env:
           CLOUDSMITH_API_KEY: ${{ secrets.CLOUDSMITH_API_KEY }}
+          CLOUDSMITH_OWNER: ${{ vars.CLOUDSMITH_OWNER }}
+          CLOUDSMITH_REPO: ${{ inputs.cloudsmith_repo || vars.CLOUDSMITH_REPO }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
 
-          OWNER="${{ steps.resolve.outputs.cloudsmith_owner }}"
-          REPO="${{ steps.resolve.outputs.cloudsmith_repo }}"
-          TARGET="${OWNER}/${REPO}"
-
-          MAIN_JAR="$(ls -1 target/*.jar | grep -vE '(-javadoc|-sources|-tests)\.jar$' | head -n 1)"
-          JAVADOC_JAR="$(ls -1 target/*-javadoc.jar | head -n 1)"
-          SOURCES_JAR="$(ls -1 target/*-sources.jar | head -n 1)"
-          TESTS_JAR="$(ls -1 target/*-tests.jar | head -n 1)"
-          POM_FILE="pom.xml"
-
-          echo "=== Cloudsmith upload target ==="
-          echo "TARGET=${TARGET}"
-          echo "MAIN_JAR=${MAIN_JAR}"
-          echo "JAVADOC_JAR=${JAVADOC_JAR}"
-          echo "SOURCES_JAR=${SOURCES_JAR}"
-          echo "TESTS_JAR=${TESTS_JAR}"
-          echo "POM_FILE=${POM_FILE}"
-          echo "================================"
-
-          # Run upload and capture stdout/stderr
-          set +e
-          cloudsmith push maven "${TARGET}" "${MAIN_JAR}" \
-            --pom-file "${POM_FILE}" \
-            --javadoc-file "${JAVADOC_JAR}" \
-            --sources-file "${SOURCES_JAR}" \
-            --extra-files "${TESTS_JAR}" \
-            > /tmp/cloudsmith_stdout.log 2> /tmp/cloudsmith_stderr.log
-          EXIT_CODE=$?
-          set -e
-
-          echo "=== Cloudsmith CLI stdout ==="
-          cat /tmp/cloudsmith_stdout.log || true
-          echo "=== Cloudsmith CLI stderr ==="
-          cat /tmp/cloudsmith_stderr.log || true
-          echo "=============================="
-
-          if [ "${EXIT_CODE}" -ne 0 ]; then
-            echo "Cloudsmith upload failed (exit code=${EXIT_CODE})"
-            exit "${EXIT_CODE}"
+          TARGET="${CLOUDSMITH_OWNER}/${CLOUDSMITH_REPO}"
+          if ! [[ "${TARGET}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid Cloudsmith owner or repository."
+            exit 1
           fi
+          echo "TARGET=${TARGET}"
 
-          echo "Cloudsmith upload succeeded"
+          BASE="${RUNNER_TEMP}/dist/${ARTIFACT_ID}-${VERSION}"
+          cloudsmith push maven "${TARGET}" "${BASE}.jar" \
+            --pom-file "${BASE}.pom" \
+            --javadoc-file "${BASE}-javadoc.jar" \
+            --sources-file "${BASE}-sources.jar" \
+            --extra-files "${BASE}-tests.jar"
