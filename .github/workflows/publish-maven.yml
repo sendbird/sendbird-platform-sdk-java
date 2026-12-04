@@ -248,22 +248,26 @@ jobs:
           set -euo pipefail
 
           S3_URL="${AWS_MAVEN_S3_URL%/}"
-          POM_KEY="${S3_URL}/${ARTIFACT_PATH}/${VERSION}/${ARTIFACT_ID}-${VERSION}.pom"
+          POM="${ARTIFACT_ID}-${VERSION}.pom"
 
           # List instead of get: the release role may list only its own prefix, so S3 answers a get
-          # of a missing key with 403. `aws s3 ls` exits with 1 and no error output when nothing matches.
+          # of a missing key with 403. `aws s3 ls` matches by prefix, so listing the .pom key would also
+          # match .pom.asc, .pom.md5 and so on, which are uploaded before the .pom. This lists the
+          # version directory and compares exact names. `aws s3 ls` exits with 1 and no error output
+          # when nothing matches.
           set +e
-          aws s3 ls "${POM_KEY}" > /dev/null 2> "${RUNNER_TEMP}/s3-ls.err"
+          aws s3 ls "${S3_URL}/${ARTIFACT_PATH}/${VERSION}/" > "${RUNNER_TEMP}/s3-ls.out" 2> "${RUNNER_TEMP}/s3-ls.err"
           CODE=$?
           set -e
 
-          if [ "${CODE}" -eq 0 ]; then
-            # The .pom is uploaded last, so its presence means an earlier run uploaded every file.
-            echo "::error::${VERSION} is already published. If an earlier run failed after the upload, check the files through CloudFront instead of running again."
+          if [ "${CODE}" -gt 1 ] || [ -s "${RUNNER_TEMP}/s3-ls.err" ]; then
+            cat "${RUNNER_TEMP}/s3-ls.err"
             exit 1
           fi
-          if [ "${CODE}" -ne 1 ] || [ -s "${RUNNER_TEMP}/s3-ls.err" ]; then
-            cat "${RUNNER_TEMP}/s3-ls.err"
+          # Each line is "<date> <time> <size> <name>". The .pom is uploaded last, so its presence means
+          # an earlier run uploaded every file.
+          if awk '{print $4}' "${RUNNER_TEMP}/s3-ls.out" | grep -qxF "${POM}"; then
+            echo "::error::${VERSION} is already published. If an earlier run failed after the upload, check the files through CloudFront instead of running again."
             exit 1
           fi
           echo "${VERSION} is not published yet"
@@ -291,8 +295,9 @@ jobs:
           rm -rf "${STAGING}"
           mkdir -p "${STAGING}/${ARTIFACT_PATH}"
 
-          # Copies nothing, and succeeds, when the artifact has no maven-metadata.xml yet.
-          # maven-metadata.xml.asc is skipped: nothing signs the metadata, and a stale signature would not match.
+          # Copies nothing, and succeeds, when the artifact has no maven-metadata.xml yet. The deploy
+          # rewrites the copied checksum files. maven-metadata.xml.asc is skipped: nothing signs the
+          # metadata, and a stale signature would not match.
           aws s3 cp "${S3_URL}/${ARTIFACT_PATH}/" "${STAGING}/${ARTIFACT_PATH}/" --recursive --no-progress \
             --exclude "*" --include "maven-metadata.xml*" --exclude "maven-metadata.xml.asc"
 
@@ -309,10 +314,14 @@ jobs:
           fi
 
           # Runs in an empty directory, so Maven loads no project, extensions or settings besides its own.
+          # The checksum algorithms are those of the published versions; Maven's default is SHA-1 and MD5
+          # only. Listing all four also rewrites every checksum of maven-metadata.xml, so no stale
+          # checksum copied above is uploaded again.
           cd "$(mktemp -d)"
           mvn -B --no-transfer-progress \
             org.apache.maven.plugins:maven-gpg-plugin:3.2.7:sign-and-deploy-file \
             -Dgpg.signer=bc \
+            -Daether.checksums.algorithms=SHA-512,SHA-256,SHA-1,MD5 \
             -DpomFile="${BASE}.pom" \
             -Dfile="${BASE}.jar" \
             -Dsources="${BASE}-sources.jar" \
@@ -335,9 +344,10 @@ jobs:
           echo "== staged files =="
           (cd "${STAGING}" && find . -type f | sort)
 
-      # The .pom goes last: the check above treats a version with a .pom as published, so a run that
-      # fails before it can run again. maven-metadata.xml follows, so it never lists a version whose
-      # files are not there yet. Nothing is deleted, and the release role cannot delete.
+      # The .pom goes last: the check above treats a version with a .pom (that exact name, not .pom.asc
+      # and the like) as published, so a run that fails before it can run again. maven-metadata.xml
+      # follows, so it never lists a version whose files are not there yet. Nothing is deleted, and the
+      # release role cannot delete.
       - name: Upload to S3
         run: |
           set -euo pipefail
